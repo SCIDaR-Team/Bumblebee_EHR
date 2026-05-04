@@ -11,9 +11,9 @@ services:
       DB_HOST:     host.docker.internal   # points to your Mac's localhost
       DB_PORT:     5432
       DB_NAME:     medrecord
-      DB_USER:     philipadetunji         # your Mac username
-      DB_PASSWORD:                        # blank — Mac default
+      DB_USER:     postgres         # your Mac username
+      DB_PASSWORD: yourpassword
     ports:
-      - "8000:8000"
+      - "8001:8001"
     extra_hosts:
       - "host.docker.internal:host-gateway"  # ensures host resolution works
