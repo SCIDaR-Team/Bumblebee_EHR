@@ -60,6 +60,18 @@ CREATE TABLE IF NOT EXISTS clinical (
     created_at    TIMESTAMPTZ DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS doctors (
+    doctor_id      TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    specialty      TEXT,
+    license_number TEXT UNIQUE,
+    phone          TEXT,
+    email          TEXT,
+    department     TEXT,
+    qualifications TEXT,
+    created_at     TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- indexes for fast lookups and search
 CREATE INDEX IF NOT EXISTS idx_visits_patient    ON visits(patient_id);
 CREATE INDEX IF NOT EXISTS idx_clinical_patient  ON clinical(patient_id);
@@ -69,6 +81,9 @@ CREATE INDEX IF NOT EXISTS idx_patients_name     ON patients USING gin(to_tsvect
 CREATE INDEX IF NOT EXISTS idx_visits_diagnosis  ON visits USING gin(to_tsvector('english', coalesce(diagnosis,'')));
 CREATE INDEX IF NOT EXISTS idx_visits_status     ON visits(status);
 CREATE INDEX IF NOT EXISTS idx_visits_billing    ON visits(billing_amount);
+CREATE INDEX IF NOT EXISTS idx_doctors_name      ON doctors USING gin(to_tsvector('english', name));
+CREATE INDEX IF NOT EXISTS idx_doctors_specialty ON doctors(specialty);
+CREATE INDEX IF NOT EXISTS idx_doctors_dept      ON doctors(department);
 """
 
 def load_csv(path):
@@ -154,6 +169,26 @@ def run():
         inserted += cur.rowcount
     conn.commit()
     print(f"   ✅ {inserted:,} clinical records inserted in {round(time.time()-t0,1)}s\n")
+
+    # ── doctors ───────────────────────────────────────────────────────────────
+    doctors_path = DATA_DIR / "synthetic_doctors.csv"
+    if doctors_path.exists():
+        doctors = load_csv(doctors_path)
+        print(f"📥 Importing {len(doctors):,} doctors...")
+        t0 = time.time()
+        inserted = 0
+        for d in doctors:
+            cur.execute("""
+                INSERT INTO doctors (doctor_id, name, specialty, license_number, phone, email, department, qualifications)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (doctor_id) DO NOTHING
+            """, (d["doctor_id"], d["name"], d.get("specialty",""), d.get("license_number") or None,
+                  d.get("phone",""), d.get("email",""), d.get("department",""), d.get("qualifications","")))
+            inserted += cur.rowcount
+        conn.commit()
+        print(f"   ✅ {inserted:,} doctors inserted in {round(time.time()-t0,1)}s\n")
+    else:
+        print("⚠️  data/synthetic_doctors.csv not found — skipping doctors import.\n")
 
     cur.close()
     conn.close()

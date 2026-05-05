@@ -15,6 +15,7 @@ import psycopg2.extras
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -97,6 +98,7 @@ def health():
                 "patients": q1(conn, "SELECT COUNT(*) AS n FROM patients")["n"],
                 "visits":   q1(conn, "SELECT COUNT(*) AS n FROM visits")["n"],
                 "clinical": q1(conn, "SELECT COUNT(*) AS n FROM clinical")["n"],
+                "doctors":  q1(conn, "SELECT COUNT(*) AS n FROM doctors")["n"],
             }
         return {"status": "ok", "database": "connected", "counts": counts}
     except Exception as e:
@@ -403,6 +405,129 @@ def analytics_clinical():
     }
 
 
+# ── doctor models ────────────────────────────────────────────────────────────
+class DoctorIn(BaseModel):
+    doctor_id: str
+    name: str
+    specialty: Optional[str] = None
+    license_number: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    department: Optional[str] = None
+    qualifications: Optional[str] = None
+
+class DoctorPatch(BaseModel):
+    name: Optional[str] = None
+    specialty: Optional[str] = None
+    license_number: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    department: Optional[str] = None
+    qualifications: Optional[str] = None
+
+
+# ── doctor routes ─────────────────────────────────────────────────────────────
+@app.get("/doctors", tags=["Doctors"])
+def list_doctors(
+    limit:  int = Query(50,  description="Max results"),
+    offset: int = Query(0,   description="Pagination offset"),
+):
+    """List all doctors ordered by name."""
+    with get_db() as conn:
+        results = rows(q(conn, "SELECT * FROM doctors ORDER BY name LIMIT %s OFFSET %s", [limit, offset]))
+        total   = q1(conn, "SELECT COUNT(*) AS n FROM doctors")["n"]
+    return {"results": results, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/doctors/{doctor_id}", tags=["Doctors"])
+def get_doctor(doctor_id: str):
+    """Fetch a single doctor by ID."""
+    id_ = doctor_id.strip().upper()
+    with get_db() as conn:
+        d = q1(conn, "SELECT * FROM doctors WHERE doctor_id=%s", [id_])
+    if not d:
+        raise HTTPException(404, f"Doctor '{id_}' not found.")
+    return row(d)
+
+
+@app.post("/doctors", tags=["Doctors"], status_code=201)
+def create_doctor(body: DoctorIn):
+    """Create a new doctor record."""
+    id_ = body.doctor_id.strip().upper()
+    with get_db() as conn:
+        existing = q1(conn, "SELECT doctor_id FROM doctors WHERE doctor_id=%s", [id_])
+        if existing:
+            raise HTTPException(409, f"Doctor '{id_}' already exists.")
+        conn.cursor().execute("""
+            INSERT INTO doctors (doctor_id, name, specialty, license_number, phone, email, department, qualifications)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (id_, body.name, body.specialty, body.license_number,
+              body.phone, body.email, body.department, body.qualifications))
+        conn.commit()
+        d = q1(conn, "SELECT * FROM doctors WHERE doctor_id=%s", [id_])
+    return row(d)
+
+
+@app.put("/doctors/{doctor_id}", tags=["Doctors"])
+def update_doctor(doctor_id: str, body: DoctorPatch):
+    """Update one or more fields on a doctor record."""
+    id_ = doctor_id.strip().upper()
+    fields = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not fields:
+        raise HTTPException(400, "No fields provided for update.")
+    set_clause = ", ".join(f"{k}=%s" for k in fields)
+    with get_db() as conn:
+        existing = q1(conn, "SELECT doctor_id FROM doctors WHERE doctor_id=%s", [id_])
+        if not existing:
+            raise HTTPException(404, f"Doctor '{id_}' not found.")
+        conn.cursor().execute(
+            f"UPDATE doctors SET {set_clause} WHERE doctor_id=%s",
+            list(fields.values()) + [id_],
+        )
+        conn.commit()
+        d = q1(conn, "SELECT * FROM doctors WHERE doctor_id=%s", [id_])
+    return row(d)
+
+
+@app.delete("/doctors/{doctor_id}", tags=["Doctors"], status_code=204)
+def delete_doctor(doctor_id: str):
+    """Delete a doctor record."""
+    id_ = doctor_id.strip().upper()
+    with get_db() as conn:
+        existing = q1(conn, "SELECT doctor_id FROM doctors WHERE doctor_id=%s", [id_])
+        if not existing:
+            raise HTTPException(404, f"Doctor '{id_}' not found.")
+        conn.cursor().execute("DELETE FROM doctors WHERE doctor_id=%s", [id_])
+        conn.commit()
+
+
+@app.get("/search/doctors", tags=["Search"])
+def search_doctors(
+    name:       Optional[str] = Query(None, description="Name (partial match)"),
+    specialty:  Optional[str] = Query(None, description="Specialty"),
+    department: Optional[str] = Query(None, description="Department"),
+    limit:      int           = Query(50),
+    offset:     int           = Query(0),
+):
+    """Search doctors by name, specialty, or department."""
+    sql, params = "SELECT * FROM doctors WHERE 1=1", []
+    if name:       sql += " AND name ILIKE %s";       params.append(f"%{name}%")
+    if specialty:  sql += " AND specialty ILIKE %s";  params.append(f"%{specialty}%")
+    if department: sql += " AND department ILIKE %s"; params.append(f"%{department}%")
+    sql += " ORDER BY name LIMIT %s OFFSET %s"; params += [limit, offset]
+
+    count_sql = "SELECT COUNT(*) AS n FROM doctors WHERE 1=1"
+    count_params = []
+    if name:       count_sql += " AND name ILIKE %s";       count_params.append(f"%{name}%")
+    if specialty:  count_sql += " AND specialty ILIKE %s";  count_params.append(f"%{specialty}%")
+    if department: count_sql += " AND department ILIKE %s"; count_params.append(f"%{department}%")
+
+    with get_db() as conn:
+        results = rows(q(conn, sql, params))
+        total   = q1(conn, count_sql, count_params)["n"]
+    return {"results": results, "total": total, "limit": limit, "offset": offset}
+
+
 # ── browser UI ────────────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def home():
@@ -486,6 +611,7 @@ def home():
     <button class="tab active" onclick="showTab('lookup')">🔍 Lookup</button>
     <button class="tab" onclick="showTab('search')">🔎 Search</button>
     <button class="tab" onclick="showTab('analytics')">📊 Analytics</button>
+    <button class="tab" onclick="showTab('doctors')">👨‍⚕️ Doctors</button>
   </div>
 
   <!-- LOOKUP TAB -->
@@ -530,6 +656,80 @@ def home():
     <div id="search-result" style="margin-top:20px"></div>
   </div>
 
+  <!-- DOCTORS TAB -->
+  <div id="tab-doctors" style="display:none">
+
+    <!-- Add Doctor button -->
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div style="color:#6b83a8;font-size:11px;font-family:'Space Mono';letter-spacing:1.2px">DOCTOR RECORDS</div>
+      <button class="btn" style="background:#f59e0b;color:#0a0f1e" onclick="openDoctorModal()">+ Add Doctor</button>
+    </div>
+
+    <!-- Search bar -->
+    <div style="background:#111d30;border:1px solid #1e2d4a;border-radius:12px;padding:16px 18px;margin-bottom:16px">
+      <div class="search-grid">
+        <input id="d-name"       type="text" placeholder="Name (partial)" />
+        <input id="d-specialty"  type="text" placeholder="Specialty" />
+        <input id="d-department" type="text" placeholder="Department" />
+      </div>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <button class="btn" onclick="searchDoctors()">Search</button>
+        <button class="btn btn-sec" onclick="listAllDoctors()">List All</button>
+      </div>
+    </div>
+
+    <div id="doctors-result"></div>
+  </div>
+
+  <!-- Doctor modal (Add / Edit) -->
+  <div id="doctor-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:100;align-items:center;justify-content:center">
+    <div style="background:#111d30;border:1px solid #1e2d4a;border-radius:16px;padding:28px 32px;width:520px;max-width:95vw;max-height:90vh;overflow-y:auto">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
+        <div style="font-size:15px;font-weight:700" id="modal-title">Add Doctor</div>
+        <button onclick="closeDoctorModal()" style="background:none;border:none;color:#6b83a8;font-size:20px;cursor:pointer">✕</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Doctor ID *</div>
+          <input id="m-id" type="text" placeholder="e.g. DR201" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;font-family:'Space Mono';outline:none" />
+        </div>
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Full Name *</div>
+          <input id="m-name" type="text" placeholder="Dr. First Last" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Specialty</div>
+          <input id="m-specialty" type="text" placeholder="e.g. Cardiology" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Department</div>
+          <input id="m-department" type="text" placeholder="e.g. Medical Ward" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">License Number</div>
+          <input id="m-license" type="text" placeholder="MDCN/R/YYYY/####" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;font-family:'Space Mono';outline:none" />
+        </div>
+        <div>
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Phone</div>
+          <input id="m-phone" type="text" placeholder="080XXXXXXXX" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+        <div style="grid-column:1/-1">
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Email</div>
+          <input id="m-email" type="text" placeholder="doctor@hospital.gov.ng" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+        <div style="grid-column:1/-1">
+          <div style="font-size:10px;color:#6b83a8;letter-spacing:1px;text-transform:uppercase;margin-bottom:4px">Qualifications</div>
+          <input id="m-qualifications" type="text" placeholder="e.g. MBBS, FMCP" style="width:100%;background:#0f1829;border:1px solid #1e2d4a;border-radius:8px;padding:9px 12px;color:#e2eaf6;font-size:13px;outline:none" />
+        </div>
+      </div>
+      <div id="modal-err" style="display:none;margin-top:12px;background:#ff6b6b18;border:1px solid #ff6b6b44;border-radius:8px;padding:8px 12px;color:#ff6b6b;font-size:13px"></div>
+      <div style="display:flex;gap:10px;margin-top:20px;justify-content:flex-end">
+        <button class="btn btn-sec" onclick="closeDoctorModal()">Cancel</button>
+        <button class="btn" id="modal-save-btn" style="background:#f59e0b;color:#0a0f1e" onclick="saveDoctor()">Save Doctor</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ANALYTICS TAB -->
   <div id="tab-analytics" style="display:none">
     <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
@@ -551,16 +751,15 @@ async function init() {
   try {
     const d = await (await fetch("/health")).json();
     const bar = document.getElementById("stats-bar");
-    const cols = [["Patients",d.counts.patients,"#00c9a7"],["Visits",d.counts.visits,"#4da6ff"],["Clinical",d.counts.clinical,"#c084fc"]];
+    const cols = [["Patients",d.counts.patients,"#00c9a7"],["Visits",d.counts.visits,"#4da6ff"],["Clinical",d.counts.clinical,"#c084fc"],["Doctors",d.counts.doctors,"#ffb347"]];
     bar.innerHTML = cols.map(([l,n,c])=>`<div><div class="sv" style="color:${c}">${Number(n).toLocaleString()}</div><div class="sl">${l}</div></div>`).join("");
   } catch(e) {}
 }
 
+const TABS = ["lookup","search","analytics","doctors"];
 function showTab(t) {
-  ["lookup","search","analytics"].forEach(n => {
-    document.getElementById("tab-"+n).style.display = n===t?"":"none";
-    document.querySelectorAll(".tab").forEach((b,i)=>b.classList.toggle("active",["lookup","search","analytics"][i]===t));
-  });
+  TABS.forEach(n => { document.getElementById("tab-"+n).style.display = n===t?"":"none"; });
+  document.querySelectorAll(".tab").forEach((b,i)=>b.classList.toggle("active",TABS[i]===t));
   if (t==="analytics") loadAnalytics("overview");
 }
 
@@ -798,6 +997,125 @@ function renderAnalytics(type, d) {
   }
   return jsonPanel(d, type.toUpperCase());
 }
+
+// ── doctors CRUD ─────────────────────────────────────────────────────────────
+let doctorModalMode = "add";   // "add" | "edit"
+let doctorEditId    = null;
+
+function renderDoctors(data) {
+  const area = document.getElementById("doctors-result");
+  const list = data.results || [];
+  if (!list.length) { area.innerHTML=`<div class="err">No doctors found.</div>`; return; }
+  area.innerHTML = `
+    <div style="color:#6b83a8;font-size:12px;margin-bottom:10px;font-family:'Space Mono'">${data.total} doctor${data.total!==1?"s":""} found</div>
+    <div style="overflow-x:auto;border:1px solid #1e2d4a;border-radius:12px">
+      <table>
+        <thead><tr>
+          <th>ID</th><th>Name</th><th>Specialty</th><th>Department</th>
+          <th>Qualifications</th><th>License</th><th>Phone</th><th>Email</th><th>Actions</th>
+        </tr></thead>
+        <tbody>${list.map(r=>`
+          <tr>
+            <td style="color:#ffb347;font-family:'Space Mono';font-size:11px">${r.doctor_id}</td>
+            <td>${r.name??""}</td>
+            <td>${r.specialty??""}</td>
+            <td>${r.department??""}</td>
+            <td>${r.qualifications??""}</td>
+            <td style="font-family:'Space Mono';font-size:11px">${r.license_number??""}</td>
+            <td>${r.phone??""}</td>
+            <td style="font-size:11px">${r.email??""}</td>
+            <td style="white-space:nowrap">
+              <button onclick='openDoctorModal(${JSON.stringify(r)})' style="background:#1a2d47;color:#4da6ff;border:1px solid #1e2d4a;border-radius:6px;padding:3px 10px;font-size:11px;cursor:pointer;margin-right:4px">Edit</button>
+              <button onclick='deleteDoctor("${r.doctor_id}")' style="background:#ff6b6b18;color:#ff6b6b;border:1px solid #ff6b6b44;border-radius:6px;padding:3px 10px;font-size:11px;cursor:pointer">Delete</button>
+            </td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+async function searchDoctors() {
+  const area = document.getElementById("doctors-result");
+  area.innerHTML = `<div class="loading">Searching doctors...</div>`;
+  const url = `/search/doctors?name=${encodeURIComponent(document.getElementById("d-name").value)}&specialty=${encodeURIComponent(document.getElementById("d-specialty").value)}&department=${encodeURIComponent(document.getElementById("d-department").value)}&limit=100`;
+  try { renderDoctors(await (await fetch(url)).json()); }
+  catch(e) { area.innerHTML=`<div class="err">⚠️ Search failed.</div>`; }
+}
+
+async function listAllDoctors() {
+  const area = document.getElementById("doctors-result");
+  area.innerHTML = `<div class="loading">Loading all doctors...</div>`;
+  try { renderDoctors(await (await fetch("/doctors?limit=200")).json()); }
+  catch(e) { area.innerHTML=`<div class="err">⚠️ Failed to load doctors.</div>`; }
+}
+
+function openDoctorModal(doc) {
+  const modal = document.getElementById("doctor-modal");
+  const isEdit = doc && doc.doctor_id;
+  doctorModalMode = isEdit ? "edit" : "add";
+  doctorEditId    = isEdit ? doc.doctor_id : null;
+  document.getElementById("modal-title").textContent = isEdit ? "Edit Doctor" : "Add Doctor";
+  document.getElementById("modal-save-btn").textContent = isEdit ? "Save Changes" : "Save Doctor";
+  document.getElementById("m-id").value             = isEdit ? doc.doctor_id        : "";
+  document.getElementById("m-id").disabled          = isEdit;
+  document.getElementById("m-name").value           = isEdit ? (doc.name||"")           : "";
+  document.getElementById("m-specialty").value      = isEdit ? (doc.specialty||"")      : "";
+  document.getElementById("m-department").value     = isEdit ? (doc.department||"")     : "";
+  document.getElementById("m-license").value        = isEdit ? (doc.license_number||"") : "";
+  document.getElementById("m-phone").value          = isEdit ? (doc.phone||"")          : "";
+  document.getElementById("m-email").value          = isEdit ? (doc.email||"")          : "";
+  document.getElementById("m-qualifications").value = isEdit ? (doc.qualifications||"") : "";
+  document.getElementById("modal-err").style.display = "none";
+  modal.style.display = "flex";
+}
+
+function closeDoctorModal() {
+  document.getElementById("doctor-modal").style.display = "none";
+  document.getElementById("m-id").disabled = false;
+}
+
+async function saveDoctor() {
+  const errEl = document.getElementById("modal-err");
+  errEl.style.display = "none";
+  const body = {
+    doctor_id:      document.getElementById("m-id").value.trim().toUpperCase(),
+    name:           document.getElementById("m-name").value.trim(),
+    specialty:      document.getElementById("m-specialty").value.trim() || null,
+    department:     document.getElementById("m-department").value.trim() || null,
+    license_number: document.getElementById("m-license").value.trim() || null,
+    phone:          document.getElementById("m-phone").value.trim() || null,
+    email:          document.getElementById("m-email").value.trim() || null,
+    qualifications: document.getElementById("m-qualifications").value.trim() || null,
+  };
+  if (!body.doctor_id || !body.name) {
+    errEl.textContent = "Doctor ID and Name are required.";
+    errEl.style.display = "block"; return;
+  }
+  const isEdit = doctorModalMode === "edit";
+  const url    = isEdit ? `/doctors/${doctorEditId}` : "/doctors";
+  const method = isEdit ? "PUT" : "POST";
+  try {
+    const r = await fetch(url, { method, headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) { errEl.textContent = d.detail || "Save failed."; errEl.style.display="block"; return; }
+    closeDoctorModal();
+    listAllDoctors();
+  } catch(e) { errEl.textContent = "Network error: "+e.message; errEl.style.display="block"; }
+}
+
+async function deleteDoctor(id) {
+  if (!confirm(`Delete doctor ${id}? This cannot be undone.`)) return;
+  try {
+    const r = await fetch(`/doctors/${id}`, { method:"DELETE" });
+    if (!r.ok) { const d=await r.json(); alert(d.detail||"Delete failed."); return; }
+    listAllDoctors();
+  } catch(e) { alert("Network error: "+e.message); }
+}
+
+// Close modal on backdrop click
+document.getElementById("doctor-modal").addEventListener("click", function(e) {
+  if (e.target === this) closeDoctorModal();
+});
 
 init();
 </script>
